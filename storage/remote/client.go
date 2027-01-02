@@ -160,7 +160,7 @@ func NewReadClient(name string, conf *ClientConfig, optFuncs ...config_util.HTTP
 	if len(conf.Headers) > 0 {
 		t = newInjectHeadersRoundTripper(conf.Headers, t)
 	}
-	httpClient.Transport = otelhttp.NewTransport(t)
+	httpClient.Transport = otelhttp.NewTransport(newCrossHostRedirectRoundTripper(t, httpClient.Transport))
 
 	// Set accepted response types, default to existing behavior if not specified.
 	acceptedResponseTypes := conf.AcceptedResponseTypes
@@ -223,7 +223,7 @@ func NewWriteClient(name string, conf *ClientConfig) (WriteClient, error) {
 		writeProtoMsg = conf.WriteProtoMsg
 	}
 	httpClient.Transport = otelhttp.NewTransport(
-		t,
+		newCrossHostRedirectRoundTripper(t, httpClient.Transport),
 		otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
 			return otelhttptrace.NewClientTrace(ctx, otelhttptrace.WithoutSubSpans())
 		}),
@@ -255,6 +255,52 @@ func (t *injectHeadersRoundTripper) RoundTrip(req *http.Request) (*http.Response
 		req.Header.Set(key, value)
 	}
 	return t.RoundTripper.RoundTrip(req)
+}
+
+// crossHostRedirectRoundTripper skips the round trippers that add custom headers
+// or credentials when a redirect leaves the host of the original request.
+// prometheus/common does the same for the credentials it adds itself.
+type crossHostRedirectRoundTripper struct {
+	// next adds the configured headers and credentials.
+	next http.RoundTripper
+	// base is the transport without them.
+	base http.RoundTripper
+}
+
+func newCrossHostRedirectRoundTripper(next, base http.RoundTripper) http.RoundTripper {
+	return &crossHostRedirectRoundTripper{next: next, base: base}
+}
+
+func (t *crossHostRedirectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if isCrossHostRedirect(req) {
+		return t.base.RoundTrip(req)
+	}
+	return t.next.RoundTrip(req)
+}
+
+// isCrossHostRedirect reports whether any hop that led to req left the host of
+// the original request. Like net/http, it treats subdomains of the original host
+// as the same host, and a later hop back to the original host does not reset it.
+func isCrossHostRedirect(req *http.Request) bool {
+	var hosts []string
+	for r := req; r != nil; {
+		hosts = append(hosts, strings.ToLower(r.URL.Hostname()))
+		if r.Response == nil {
+			break
+		}
+		r = r.Response.Request
+	}
+	original := hosts[len(hosts)-1]
+	for _, host := range hosts {
+		if host == original {
+			continue
+		}
+		// A colon or a percent sign means an IPv6 address, which has no subdomains.
+		if strings.ContainsAny(host, ":%") || !strings.HasSuffix(host, "."+original) {
+			return true
+		}
+	}
+	return false
 }
 
 const defaultBackoff = 0
